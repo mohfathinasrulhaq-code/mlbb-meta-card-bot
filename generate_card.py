@@ -39,7 +39,27 @@ LANE_WORDS = {
     "mid", "mid lane", "roam", "roamer", "lanes", "lane", "lanes:", "lane:",
 }
 
-ALL_ROLE_LANE_TOKENS = ROLE_WORDS | LANE_WORDS | {
+NAV_FOOTER_TOKENS = {
+    "tools",
+    "statistik hero",
+    "counter pick",
+    "komposisi tim",
+    "matchup",
+    "daftar item",
+    "komunitas",
+    "diskusi",
+    "panduan",
+    "lainnya",
+    "kebijakan privasi",
+    "kebijakan",
+    "privasi",
+    "syarat",
+    "syarat & ketentuan",
+    "tentang kami",
+    "kontak",
+}
+
+ALL_ROLE_LANE_TOKENS = ROLE_WORDS | LANE_WORDS | NAV_FOOTER_TOKENS | {
     "tier", "semua", "filter", "mlbb.io", "mlbb", ".io", "lane",
 }
 
@@ -111,9 +131,10 @@ def is_role_or_lane_text(text: str) -> bool:
 
 def is_valid_hero_name(name: str) -> bool:
     cleaned = re.sub(r"\s+", " ", name or "").strip()
+    low = cleaned.lower()
     if len(cleaned) < 2 or len(cleaned) > 24:
         return False
-    if is_role_or_lane_text(cleaned):
+    if low in NAV_FOOTER_TOKENS or is_role_or_lane_text(cleaned):
         return False
     if re.fullmatch(r"(SS|S|A|B|C|D)", cleaned, re.I):
         return False
@@ -183,6 +204,13 @@ def extract_tier_groups_with_images(
     seen_in_tier = {k: set() for k in groups_map}
 
     for line in all_lines:
+        low = line.lower().strip()
+
+        if current_tier is not None and (
+            low in NAV_FOOTER_TOKENS or low.startswith("mlbb.io adalah")
+        ):
+            break
+
         m_tier = re.fullmatch(r"(SS|S|A|B|C|D)", line)
         if m_tier:
             current_tier = m_tier.group(1)
@@ -556,8 +584,11 @@ def render_category_png(cat: dict) -> bytes:
         tier_layout = []
         total_h = 156
         for grp in cat["groups"]:
-            # Prioritaskan foto hero saja; jika tidak ada foto, pakai nama hero saja tanpa role/lane
-            heroes = [h for h in grp["heroes"] if not is_role_or_lane_text(h["name"])][:36]
+            heroes = [
+                h for h in grp["heroes"]
+                if not is_role_or_lane_text(h["name"])
+                and h["name"].strip().lower() not in NAV_FOOTER_TOKENS
+            ][:36]
             if not heroes:
                 continue
             rows_needed = max(1, (len(heroes) + cols_count - 1) // cols_count)
