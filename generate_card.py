@@ -18,7 +18,7 @@ FORCE_SEND = os.environ.get("FORCE_SEND", "false").lower() == "true"
 STATE_FILE = "last_meta_hash.txt"
 INTERVAL_SECONDS = (9 * 60 + 45) * 60  # 9 jam 45 menit = 35.100 detik
 
-KNOWN_ROLES = {
+NOISE_TOKENS = {
     "tank",
     "fighter",
     "assassin",
@@ -30,6 +30,22 @@ KNOWN_ROLES = {
     "gold lane",
     "mid lane",
     "roam",
+    "roles:",
+    "lanes:",
+    "role:",
+    "lane:",
+    "tier",
+    "semua",
+    "filter",
+}
+
+TIER_STYLES = {
+    "SS": ((147, 51, 234), "Pick tier dewa yang menentukan meta"),
+    "S": ((220, 38, 38), "Pick tier atas yang mendominasi meta"),
+    "A": ((234, 88, 12), "Hero kuat yang konsisten berperforma baik"),
+    "B": ((202, 138, 4), "Hero seimbang dengan kekuatan situasional"),
+    "C": ((22, 163, 74), "Pick yang layak tapi mungkin butuh koordinasi tim"),
+    "D": ((37, 99, 235), "Hero yang saat ini underperforming"),
 }
 
 
@@ -44,6 +60,29 @@ def load_font(size: int, bold: bool = False):
         if os.path.exists(path):
             return ImageFont.truetype(path, size)
     return ImageFont.load_default()
+
+
+def wrap_text_by_width(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+    if not text:
+        return ["-"]
+    words = text.split()
+    lines = []
+    current = ""
+
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+
+    if current:
+        lines.append(current)
+
+    return lines or ["-"]
 
 
 def fetch_lines(url: str) -> list[str]:
@@ -94,15 +133,15 @@ def collect_lines_between(
 
 
 def parse_hero_cards(section_lines: list[str], tag_label: str) -> list[dict]:
-    """
-    Memparsing kartu hero seperti pada 'Kuat & Sering Dipakai',
-    'Hero yang Harus Dihindari', dan 'Permata Tersembunyi'.
-    """
     items = []
     i = 0
     while i < len(section_lines):
         line = section_lines[i]
-        if re.match(r"^(op\s*banget|jebakan|kurang\s*dilirik)$", line, re.I) or len(line) > 35:
+        if (
+            re.match(r"^(op\s*banget|jebakan|kurang\s*dilirik)$", line, re.I)
+            or len(line) > 35
+            or line.lower() in NOISE_TOKENS
+        ):
             i += 1
             continue
 
@@ -114,38 +153,57 @@ def parse_hero_cards(section_lines: list[str], tag_label: str) -> list[dict]:
             r"^(op\s*banget|jebakan|kurang\s*dilirik)$", section_lines[i + 1], re.I
         ):
             badge = section_lines[i + 1]
-            if i + 2 < len(section_lines) and len(section_lines[i + 2]) > 25:
+            if i + 2 < len(section_lines) and len(section_lines[i + 2]) > 22:
                 note = section_lines[i + 2]
                 i += 3
             else:
                 i += 2
-        elif i + 1 < len(section_lines) and len(section_lines[i + 1]) > 25:
+        elif i + 1 < len(section_lines) and len(section_lines[i + 1]) > 22:
             note = section_lines[i + 1]
             i += 2
         else:
             i += 1
 
-        if hero_name.lower() not in KNOWN_ROLES:
+        if hero_name.lower() not in NOISE_TOKENS:
             items.append({"name": hero_name, "badge": badge, "note": note})
 
     return items[:8]
 
 
+def is_clean_hero_name(line: str) -> bool:
+    low = line.lower().strip()
+    if not low or low in NOISE_TOKENS:
+        return False
+    if low.endswith(":"):
+        return False
+    if re.match(r"^(ss|s|a|b|c|d)$", line, re.I):
+        return False
+    if len(line) > 26:
+        return False
+    # Abaikan kalimat deskripsi tier
+    if re.match(
+        r"^(pick\s+tier|hero\s+kuat|hero\s+seimbang|pick\s+yang\s+layak|hero\s+yang\s+saat\s+ini)",
+        low,
+    ):
+        return False
+    return True
+
+
 def parse_tier_groups(tier_lines: list[str]) -> list[dict]:
-    """
-    Memparsing bagian TIER (SS, S, A, B, C) beserta deskripsi dan daftar hero.
-    """
     groups = []
     current = None
 
     for line in tier_lines:
-        m_tier = re.match(r"^(SS|S|A|B|C)$", line)
+        m_tier = re.match(r"^(SS|S|A|B|C|D)$", line)
         if m_tier:
             if current and current["heroes"]:
                 groups.append(current)
+            t_code = m_tier.group(1)
+            color, default_desc = TIER_STYLES.get(t_code, ((71, 85, 105), ""))
             current = {
-                "tier": m_tier.group(1),
-                "desc": "",
+                "tier": t_code,
+                "color": color,
+                "desc": default_desc,
                 "heroes": [],
             }
             continue
@@ -153,16 +211,16 @@ def parse_tier_groups(tier_lines: list[str]) -> list[dict]:
         if current is None:
             continue
 
-        if re.match(r"^tier$", line, re.I):
-            continue
-
-        if not current["desc"] and len(line.split()) >= 4 and not re.match(r"^[A-Z][a-zA-Z0-9 .'-]{1,22}$", line):
+        low = line.lower().strip()
+        if re.match(
+            r"^(pick\s+tier|hero\s+kuat|hero\s+seimbang|pick\s+yang\s+layak|hero\s+yang\s+saat\s+ini)",
+            low,
+        ):
             current["desc"] = line
             continue
 
-        if line.lower() not in KNOWN_ROLES and len(line) <= 24:
-            if line not in current["heroes"]:
-                current["heroes"].append(line)
+        if is_clean_hero_name(line) and line not in current["heroes"]:
+            current["heroes"].append(line)
 
     if current and current["heroes"]:
         groups.append(current)
@@ -171,9 +229,6 @@ def parse_tier_groups(tier_lines: list[str]) -> list[dict]:
 
 
 def parse_up_down_movement(section_lines: list[str], is_percent: bool) -> dict:
-    """
-    Memparsing bagian NAIK dan TURUN pada pergerakan win rate / skor tier.
-    """
     mode = None
     up_list = []
     down_list = []
@@ -213,7 +268,7 @@ def parse_up_down_movement(section_lines: list[str], is_percent: bool) -> dict:
             elif mode == "down" and len(down_list) < 10:
                 down_list.append(entry)
             pending_hero = None
-        elif len(line) <= 26 and line.lower() not in KNOWN_ROLES:
+        elif is_clean_hero_name(line):
             pending_hero = line
 
     return {"up": up_list, "down": down_list}
@@ -360,13 +415,34 @@ def scrape_all_categories() -> list[dict]:
 
 
 def render_category_png(cat: dict) -> bytes:
-    w = 1040
+    w = 1080
     kind = cat["kind"]
 
-    if kind == "cards":
+    f_kicker = load_font(14, bold=True)
+    f_title = load_font(34, bold=True)
+    f_sub = load_font(17, bold=False)
+    f_h2 = load_font(20, bold=True)
+    f_body = load_font(17, bold=False)
+    f_bold = load_font(18, bold=True)
+    f_foot = load_font(14, bold=False)
+
+    dummy_img = Image.new("RGB", (w, 100), (18, 22, 33))
+    dummy_draw = ImageDraw.Draw(dummy_img)
+
+    if kind == "tiers":
+        # Hitung tinggi dinamis per blok tier agar tidak terpotong
+        tier_blocks = []
+        total_h = 165
+        hero_box_w = w - 210
+        for grp in cat["groups"]:
+            heroes_joined = ", ".join(grp["heroes"])
+            wrapped_heroes = wrap_text_by_width(dummy_draw, heroes_joined, f_body, hero_box_w)
+            block_h = max(84, 48 + len(wrapped_heroes) * 24)
+            tier_blocks.append((grp, wrapped_heroes, block_h))
+            total_h += block_h + 14
+        h = total_h + 56
+    elif kind == "cards":
         h = 190 + len(cat["items"]) * 82 + 70
-    elif kind == "tiers":
-        h = 190 + len(cat["groups"]) * 112 + 70
     else:
         max_rows = max(len(cat["movement"]["up"]), len(cat["movement"]["down"]), 1)
         h = 220 + max_rows * 48 + 70
@@ -377,14 +453,6 @@ def render_category_png(cat: dict) -> bytes:
     accent = cat["accent"]
     draw.rectangle([0, 0, 8, h], fill=accent)
 
-    f_kicker = load_font(14, bold=True)
-    f_title = load_font(34, bold=True)
-    f_sub = load_font(17, bold=False)
-    f_h2 = load_font(20, bold=True)
-    f_body = load_font(17, bold=False)
-    f_bold = load_font(18, bold=True)
-    f_foot = load_font(14, bold=False)
-
     draw.text((44, 28), "MLBB META & TIER • 1 KATEGORI", fill=accent, font=f_kicker)
     draw.text((44, 52), cat["title"], fill=(255, 255, 255), font=f_title)
     wib_now = datetime.now(timezone(timedelta(hours=7))).strftime("%d %b %Y, %H:%M WIB")
@@ -393,24 +461,32 @@ def render_category_png(cat: dict) -> bytes:
 
     y = 152
 
-    if kind == "cards":
+    if kind == "tiers":
+        for grp, wrapped_heroes, block_h in tier_blocks:
+            t_color = grp.get("color", accent)
+            draw.rounded_rectangle([44, y, w - 44, y + block_h], radius=8, fill=(26, 32, 46))
+            # Badge tier di sisi kiri seperti website sumber
+            draw.rounded_rectangle([58, y + 12, 134, y + block_h - 12], radius=8, fill=t_color)
+            draw.text((80, y + (block_h // 2) - 18), grp["tier"], fill=(255, 255, 255), font=f_title)
+            draw.text((84, y + (block_h // 2) + 20), "TIER", fill=(241, 245, 249), font=f_foot)
+
+            # Deskripsi di atas & daftar hero bersih di bawah
+            draw.text((152, y + 12), grp["desc"], fill=(168, 179, 199), font=f_body)
+            hy = y + 38
+            for hline in wrapped_heroes:
+                draw.text((152, hy), hline, fill=(248, 250, 252), font=f_bold)
+                hy += 24
+
+            y += block_h + 14
+
+    elif kind == "cards":
         for idx, item in enumerate(cat["items"], start=1):
             draw.rounded_rectangle([44, y, w - 44, y + 68], radius=8, fill=(26, 32, 46))
             draw.text((62, y + 10), f"{idx}. {item['name']}", fill=(248, 250, 252), font=f_bold)
             draw.text((420, y + 11), f"[{item['badge']}]", fill=accent, font=f_body)
             note = item["note"] if item["note"] else "-"
-            draw.text((62, y + 38), note[:95], fill=(186, 196, 214), font=f_body)
+            draw.text((62, y + 38), note[:100], fill=(186, 196, 214), font=f_body)
             y += 82
-
-    elif kind == "tiers":
-        for grp in cat["groups"]:
-            draw.rounded_rectangle([44, y, w - 44, y + 96], radius=8, fill=(26, 32, 46))
-            draw.rounded_rectangle([60, y + 14, 116, y + 50], radius=6, fill=accent)
-            draw.text((78, y + 20), grp["tier"], fill=(255, 255, 255), font=f_bold)
-            draw.text((132, y + 18), grp["desc"][:78], fill=(186, 196, 214), font=f_body)
-            heroes_str = ", ".join(grp["heroes"][:14])
-            draw.text((60, y + 60), heroes_str[:105], fill=(248, 250, 252), font=f_body)
-            y += 112
 
     else:
         col_mid = w // 2
