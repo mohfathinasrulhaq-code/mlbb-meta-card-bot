@@ -2,13 +2,18 @@ name: MLBB Meta & Tier Card Bot
 
 on:
   schedule:
-    - cron: "0 */3 * * *"
+    # 00.00 WIB = 17.00 UTC (berjalan 1 hari sekali)
+    - cron: "0 17 * * *"
   workflow_dispatch:
     inputs:
       force_send:
-        description: "Paksa kirim gambar meski hash/interval belum berubah (true/false)"
+        description: "Paksa kirim walau belum 24 jam / hash sama"
         required: false
-        default: "false"
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
 
 permissions:
   contents: write
@@ -18,38 +23,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Verify webhook secret presence
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
-          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
-            echo "::error::DISCORD_WEBHOOK_URL kosong di job ini. Pastikan sudah dibuat di Settings -> Secrets and variables -> Actions -> Repository secrets."
-            exit 1
-          fi
-          echo "DISCORD_WEBHOOK_URL terdeteksi (panjang karakter: ${#DISCORD_WEBHOOK_URL})."
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 pillow
 
-      - name: Run card generator & webhook sender
+      - name: Run MLBB Meta & Tier Bot
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          FORCE_SEND: ${{ github.event.inputs.force_send || 'false' }}
+          FORCE_SEND: ${{ inputs.force_send || 'false' }}
         run: python generate_card.py
 
-      - name: Commit updated state if changed
+      - name: Save state file (last_meta_hash.txt)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update MLBB meta card state"
+          if git status --porcelain last_meta_hash.txt | grep -q .; then
+            git add last_meta_hash.txt
+            git commit -m "chore: update last_meta_hash.txt [skip ci]"
             git push
           fi

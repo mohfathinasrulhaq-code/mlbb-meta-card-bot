@@ -18,7 +18,7 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 FORCE_SEND = os.environ.get("FORCE_SEND", "false").lower() == "true"
 
 STATE_FILE = "last_meta_hash.txt"
-INTERVAL_SECONDS = (9 * 60 + 45) * 60  # 9 jam 45 menit = 35.100 detik
+INTERVAL_SECONDS = 24 * 60 * 60  # 24 jam = 86.400 detik
 
 HTTP_HEADERS = {
     "User-Agent": (
@@ -71,6 +71,8 @@ TIER_STYLES = {
     "C": ((22, 163, 74), "Pick yang layak tapi mungkin butuh koordinasi tim"),
     "D": ((37, 99, 235), "Hero yang saat ini underperforming"),
 }
+
+FOOTER_TEXT = "1 pesan = 1 kategori • Update otomatis tiap 24 jam (00.00 WIB)"
 
 
 def load_font(size: int, bold: bool = False):
@@ -643,12 +645,7 @@ def render_category_png(cat: dict) -> bytes:
             y += box_h + 12
 
         draw.line([(44, h - 38), (w - 44, h - 38)], fill=(42, 50, 68, 255), width=1)
-        draw.text(
-            (44, h - 26),
-            "1 pesan = 1 kategori • Otomatis update tiap 9 jam 45 menit",
-            fill=(148, 163, 184, 255),
-            font=f_foot,
-        )
+        draw.text((44, h - 26), FOOTER_TEXT, fill=(148, 163, 184, 255), font=f_foot)
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="PNG", optimize=True)
         return buf.getvalue()
@@ -708,12 +705,7 @@ def render_category_png(cat: dict) -> bytes:
             y += row_h + gap
 
         draw.line([(margin_x, h - 38), (w - margin_x, h - 38)], fill=(42, 50, 68, 255), width=1)
-        draw.text(
-            (margin_x, h - 26),
-            "1 pesan = 1 kategori • Otomatis update tiap 9 jam 45 menit",
-            fill=(148, 163, 184, 255),
-            font=f_foot,
-        )
+        draw.text((margin_x, h - 26), FOOTER_TEXT, fill=(148, 163, 184, 255), font=f_foot)
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="PNG", optimize=True)
         return buf.getvalue()
@@ -773,12 +765,7 @@ def render_category_png(cat: dict) -> bytes:
             y += row_h + row_gap
 
         draw.line([(margin_x, h - 38), (w - margin_x, h - 38)], fill=(42, 50, 68, 255), width=1)
-        draw.text(
-            (margin_x, h - 26),
-            "1 pesan = 1 kategori • Otomatis update tiap 9 jam 45 menit",
-            fill=(148, 163, 184, 255),
-            font=f_foot,
-        )
+        draw.text((margin_x, h - 26), FOOTER_TEXT, fill=(148, 163, 184, 255), font=f_foot)
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="PNG", optimize=True)
         return buf.getvalue()
@@ -817,8 +804,8 @@ def main():
     last_ts, prev_digest = read_state()
 
     if not FORCE_SEND and last_ts > 0 and (now_epoch - last_ts) < INTERVAL_SECONDS:
-        sisa_menit = (INTERVAL_SECONDS - (now_epoch - last_ts)) // 60
-        print(f"Belum genap 9 jam 45 menit. Sisa sekitar {sisa_menit} menit.")
+        sisa_jam = (INTERVAL_SECONDS - (now_epoch - last_ts)) // 3600
+        print(f"Belum genap 24 jam. Sisa sekitar {sisa_jam} jam.")
         return
 
     categories = scrape_all_categories()
