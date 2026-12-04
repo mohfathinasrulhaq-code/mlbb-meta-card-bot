@@ -28,6 +28,16 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Verify webhook secret presence
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::error::DISCORD_WEBHOOK_URL kosong di job ini. Pastikan sudah dibuat di Settings -> Secrets and variables -> Actions -> Repository secrets."
+            exit 1
+          fi
+          echo "DISCORD_WEBHOOK_URL terdeteksi (panjang karakter: ${#DISCORD_WEBHOOK_URL})."
+
       - name: Run card generator & webhook sender
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
