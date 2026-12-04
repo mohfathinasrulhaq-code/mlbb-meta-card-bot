@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 import requests
@@ -17,25 +18,18 @@ FORCE_SEND = os.environ.get("FORCE_SEND", "false").lower() == "true"
 STATE_FILE = "last_meta_hash.txt"
 INTERVAL_SECONDS = (9 * 60 + 45) * 60  # 9 jam 45 menit = 35.100 detik
 
-TIER_COLORS = {
-    "SS+": ((190, 24, 93), (255, 255, 255)),
-    "SS": ((220, 38, 38), (255, 255, 255)),
-    "S+": ((234, 88, 12), (255, 255, 255)),
-    "S": ((217, 119, 6), (255, 255, 255)),
-    "A+": ((22, 163, 74), (255, 255, 255)),
-    "A": ((21, 128, 61), (255, 255, 255)),
-    "B": ((37, 99, 235), (255, 255, 255)),
-    "C": ((100, 116, 139), (255, 255, 255)),
-    "D": ((71, 85, 105), (226, 232, 240)),
-}
-
-ROLE_DOTS = {
-    "Fighter": (249, 115, 22),
-    "Mage": (6, 182, 212),
-    "Assassin": (244, 63, 94),
-    "Tank": (59, 130, 246),
-    "Marksman": (234, 179, 8),
-    "Support": (34, 197, 94),
+KNOWN_ROLES = {
+    "tank",
+    "fighter",
+    "assassin",
+    "mage",
+    "marksman",
+    "support",
+    "exp lane",
+    "jungle",
+    "gold lane",
+    "mid lane",
+    "roam",
 }
 
 
@@ -56,7 +50,11 @@ def fetch_lines(url: str) -> list[str]:
     resp = requests.get(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
             "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8",
         },
         timeout=25,
@@ -66,206 +64,387 @@ def fetch_lines(url: str) -> list[str]:
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
     raw_text = soup.get_text("\n")
-    return [re.sub(r"\s+", " ", line).strip() for line in raw_text.splitlines() if line.strip()]
+    return [
+        re.sub(r"\s+", " ", line).strip()
+        for line in raw_text.splitlines()
+        if line.strip()
+    ]
 
 
-def collect_between(lines: list[str], start_rx: re.Pattern, stop_rxs: list[re.Pattern], limit: int = 12) -> list[str]:
-    start_idx = next((i for i, l in enumerate(lines) if start_rx.search(l)), -1)
+def collect_lines_between(
+    lines: list[str],
+    start_rxs: list[re.Pattern],
+    stop_rxs: list[re.Pattern],
+) -> list[str]:
+    start_idx = next(
+        (i for i, l in enumerate(lines) if any(rx.search(l) for rx in start_rxs)),
+        -1,
+    )
     if start_idx == -1:
         return []
+
     out = []
     for line in lines[start_idx + 1 :]:
         if any(rx.search(line) for rx in stop_rxs):
             break
-        if len(line) > 1 and not re.match(r"^(filter|semua|role|tier)$", line, re.I):
-            if line not in out:
-                out.append(line)
-        if len(out) >= limit:
-            break
+        if re.match(r"^diperbarui\s+setiap\s+hari$", line, re.I):
+            continue
+        out.append(line)
     return out
 
 
-def scrape_mlbb_data() -> dict:
+def parse_hero_cards(section_lines: list[str], tag_label: str) -> list[dict]:
+    """
+    Memparsing kartu hero seperti pada 'Kuat & Sering Dipakai',
+    'Hero yang Harus Dihindari', dan 'Permata Tersembunyi'.
+    """
+    items = []
+    i = 0
+    while i < len(section_lines):
+        line = section_lines[i]
+        if re.match(r"^(op\s*banget|jebakan|kurang\s*dilirik)$", line, re.I) or len(line) > 35:
+            i += 1
+            continue
+
+        hero_name = line
+        badge = tag_label
+        note = ""
+
+        if i + 1 < len(section_lines) and re.match(
+            r"^(op\s*banget|jebakan|kurang\s*dilirik)$", section_lines[i + 1], re.I
+        ):
+            badge = section_lines[i + 1]
+            if i + 2 < len(section_lines) and len(section_lines[i + 2]) > 25:
+                note = section_lines[i + 2]
+                i += 3
+            else:
+                i += 2
+        elif i + 1 < len(section_lines) and len(section_lines[i + 1]) > 25:
+            note = section_lines[i + 1]
+            i += 2
+        else:
+            i += 1
+
+        if hero_name.lower() not in KNOWN_ROLES:
+            items.append({"name": hero_name, "badge": badge, "note": note})
+
+    return items[:8]
+
+
+def parse_tier_groups(tier_lines: list[str]) -> list[dict]:
+    """
+    Memparsing bagian TIER (SS, S, A, B, C) beserta deskripsi dan daftar hero.
+    """
+    groups = []
+    current = None
+
+    for line in tier_lines:
+        m_tier = re.match(r"^(SS|S|A|B|C)$", line)
+        if m_tier:
+            if current and current["heroes"]:
+                groups.append(current)
+            current = {
+                "tier": m_tier.group(1),
+                "desc": "",
+                "heroes": [],
+            }
+            continue
+
+        if current is None:
+            continue
+
+        if re.match(r"^tier$", line, re.I):
+            continue
+
+        if not current["desc"] and len(line.split()) >= 4 and not re.match(r"^[A-Z][a-zA-Z0-9 .'-]{1,22}$", line):
+            current["desc"] = line
+            continue
+
+        if line.lower() not in KNOWN_ROLES and len(line) <= 24:
+            if line not in current["heroes"]:
+                current["heroes"].append(line)
+
+    if current and current["heroes"]:
+        groups.append(current)
+
+    return groups
+
+
+def parse_up_down_movement(section_lines: list[str], is_percent: bool) -> dict:
+    """
+    Memparsing bagian NAIK dan TURUN pada pergerakan win rate / skor tier.
+    """
+    mode = None
+    up_list = []
+    down_list = []
+
+    val_pattern = (
+        re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*%$")
+        if is_percent
+        else re.compile(r"^([+-]?\d+(?:\.\d+)?)$")
+    )
+
+    pending_hero = None
+    for line in section_lines:
+        if re.match(r"^naik$", line, re.I):
+            mode = "up"
+            pending_hero = None
+            continue
+        if re.match(r"^turun$", line, re.I):
+            mode = "down"
+            pending_hero = None
+            continue
+        if re.match(r"^dibandingkan\s+dengan\b", line, re.I) or re.match(
+            r"^\d+\s+hari\s+terakhir\s+vs\b", line, re.I
+        ):
+            continue
+
+        if mode is None:
+            continue
+
+        m_val = val_pattern.match(line)
+        if m_val and pending_hero:
+            num = float(m_val.group(1))
+            sign = "+" if num > 0 else ""
+            formatted = f"{sign}{num:.2f}%" if is_percent else f"{sign}{num:.2f}"
+            entry = {"hero": pending_hero, "delta": formatted}
+            if mode == "up" and len(up_list) < 10:
+                up_list.append(entry)
+            elif mode == "down" and len(down_list) < 10:
+                down_list.append(entry)
+            pending_hero = None
+        elif len(line) <= 26 and line.lower() not in KNOWN_ROLES:
+            pending_hero = line
+
+    return {"up": up_list, "down": down_list}
+
+
+def scrape_all_categories() -> list[dict]:
     tier_lines = fetch_lines(TIER_URL)
     meta_lines = fetch_lines(META_URL)
 
-    strong_spammed = collect_between(
+    strong_raw = collect_lines_between(
         tier_lines,
-        re.compile(r"^kuat\s*&\s*sering\s*dipakai$", re.I),
-        [re.compile(r"hero\s*yang\s*harus\s*dihindari", re.I), re.compile(r"permata\s*tersembunyi", re.I), re.compile(r"^tier$", re.I)],
+        [re.compile(r"^kuat\s*&\s*sering\s*dipakai$", re.I)],
+        [
+            re.compile(r"^hero\s*yang\s*harus\s*dihindari$", re.I),
+            re.compile(r"^permata\s*tersembunyi$", re.I),
+            re.compile(r"^tier$", re.I),
+        ],
     )
-    avoid_heroes = collect_between(
+    avoid_raw = collect_lines_between(
         tier_lines,
-        re.compile(r"hero\s*yang\s*harus\s*dihindari", re.I),
-        [re.compile(r"permata\s*tersembunyi", re.I), re.compile(r"^tier$", re.I)],
+        [re.compile(r"^hero\s*yang\s*harus\s*dihindari$", re.I)],
+        [
+            re.compile(r"^permata\s*tersembunyi$", re.I),
+            re.compile(r"^tier$", re.I),
+        ],
     )
-    hidden_gems = collect_between(
+    gems_raw = collect_lines_between(
         tier_lines,
-        re.compile(r"permata\s*tersembunyi", re.I),
+        [re.compile(r"^permata\s*tersembunyi$", re.I)],
         [re.compile(r"^tier$", re.I)],
     )
-    tier_section = collect_between(
+    tier_raw = collect_lines_between(
         tier_lines,
-        re.compile(r"^tier$", re.I),
-        [re.compile(r"mlbb\.io\s+adalah", re.I)],
-        limit=24,
+        [re.compile(r"^tier$", re.I)],
+        [re.compile(r"^mlbb\.io\s+adalah", re.I)],
     )
 
-    win_rate_move = collect_between(
+    wr_raw = collect_lines_between(
         meta_lines,
-        re.compile(r"pergerakan\s+win\s*rate", re.I),
-        [re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*7\s*hari", re.I)],
+        [re.compile(r"^pergerakan\s+win\s*rate$", re.I)],
+        [
+            re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*7\s*hari\s+terakhir", re.I),
+            re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*1\s*hari\s+terakhir", re.I),
+        ],
     )
-    score_7d_move = collect_between(
+    t7_raw = collect_lines_between(
         meta_lines,
-        re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*7\s*hari\s*terakhir", re.I),
-        [re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*1\s*hari", re.I)],
+        [re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*7\s*hari\s+terakhir", re.I)],
+        [re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*1\s*hari\s+terakhir", re.I)],
     )
-    score_1d_move = collect_between(
+    t1_raw = collect_lines_between(
         meta_lines,
-        re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*1\s*hari\s*terakhir", re.I),
-        [re.compile(r"mlbb\.io\s+adalah", re.I)],
+        [re.compile(r"pergerakan\s+skor\s+tier\s*[—–-]\s*1\s*hari\s+terakhir", re.I)],
+        [re.compile(r"^mlbb\.io\s+adalah", re.I)],
     )
 
-    return {
-        "hero_tier": {
-            "kuat_sering_dipakai": strong_spammed,
-            "harus_dihindari": avoid_heroes,
-            "permata_tersembunyi": hidden_gems,
-            "tier": tier_section,
-        },
-        "meta_movement": {
-            "win_rate": win_rate_move,
-            "skor_tier_7_hari": score_7d_move,
-            "skor_tier_1_hari": score_1d_move,
-        },
-    }
+    categories = []
+
+    strong_items = parse_hero_cards(strong_raw, "OP Banget")
+    if strong_items:
+        categories.append({
+            "id": "kuat-sering-dipakai",
+            "title": "Kuat & Sering Dipakai",
+            "subtitle": "Sumber: mlbb.io/id/hero-tier",
+            "kind": "cards",
+            "accent": (34, 197, 94),
+            "items": strong_items,
+            "caption": "⭐ **Kuat & Sering Dipakai** (`mlbb.io/id/hero-tier`)",
+        })
+
+    avoid_items = parse_hero_cards(avoid_raw, "Jebakan")
+    if avoid_items:
+        categories.append({
+            "id": "hero-harus-dihindari",
+            "title": "Hero yang Harus Dihindari",
+            "subtitle": "Sumber: mlbb.io/id/hero-tier",
+            "kind": "cards",
+            "accent": (239, 68, 68),
+            "items": avoid_items,
+            "caption": "⚠️ **Hero yang Harus Dihindari** (`mlbb.io/id/hero-tier`)",
+        })
+
+    gem_items = parse_hero_cards(gems_raw, "Kurang Dilirik")
+    if gem_items:
+        categories.append({
+            "id": "permata-tersembunyi",
+            "title": "Permata Tersembunyi",
+            "subtitle": "Sumber: mlbb.io/id/hero-tier",
+            "kind": "cards",
+            "accent": (56, 189, 248),
+            "items": gem_items,
+            "caption": "💎 **Permata Tersembunyi** (`mlbb.io/id/hero-tier`)",
+        })
+
+    tier_groups = parse_tier_groups(tier_raw)
+    if tier_groups:
+        categories.append({
+            "id": "tier-list",
+            "title": "TIER",
+            "subtitle": "Sumber: mlbb.io/id/hero-tier",
+            "kind": "tiers",
+            "accent": (225, 29, 72),
+            "groups": tier_groups,
+            "caption": "🏆 **Daftar TIER Hero** (`mlbb.io/id/hero-tier`)",
+        })
+
+    wr_move = parse_up_down_movement(wr_raw, is_percent=True)
+    if wr_move["up"] or wr_move["down"]:
+        categories.append({
+            "id": "pergerakan-win-rate",
+            "title": "Pergerakan win rate",
+            "subtitle": "1 hari terakhir vs 7 hari terakhir • Sumber: mlbb.io/id/meta",
+            "kind": "movement",
+            "accent": (59, 130, 246),
+            "movement": wr_move,
+            "caption": "📊 **Pergerakan Win Rate** (`mlbb.io/id/meta`)",
+        })
+
+    t7_move = parse_up_down_movement(t7_raw, is_percent=False)
+    if t7_move["up"] or t7_move["down"]:
+        categories.append({
+            "id": "pergerakan-skor-tier-7h",
+            "title": "Pergerakan skor tier — 7 hari terakhir",
+            "subtitle": "Sumber: mlbb.io/id/meta",
+            "kind": "movement",
+            "accent": (168, 85, 247),
+            "movement": t7_move,
+            "caption": "📈 **Pergerakan Skor Tier — 7 Hari Terakhir** (`mlbb.io/id/meta`)",
+        })
+
+    t1_move = parse_up_down_movement(t1_raw, is_percent=False)
+    if t1_move["up"] or t1_move["down"]:
+        categories.append({
+            "id": "pergerakan-skor-tier-1h",
+            "title": "Pergerakan skor tier — 1 hari terakhir",
+            "subtitle": "Sumber: mlbb.io/id/meta",
+            "kind": "movement",
+            "accent": (249, 115, 22),
+            "movement": t1_move,
+            "caption": "⏱️ **Pergerakan Skor Tier — 1 Hari Terakhir** (`mlbb.io/id/meta`)",
+        })
+
+    return categories
 
 
-def build_table_rows(data: dict) -> list[dict]:
-    ht = data["hero_tier"]
-    mm = data["meta_movement"]
+def render_category_png(cat: dict) -> bytes:
+    w = 1040
+    kind = cat["kind"]
 
-    rows = []
-    categories = [
-        ("Kuat & Sering Dipakai", "SS", 54.5, 22.0, 14.5, "Fighter", ht["kuat_sering_dipakai"]),
-        ("Permata Tersembunyi", "A", 53.2, 4.5, 3.1, "Mage", ht["permata_tersembunyi"]),
-        ("Hero Harus Dihindari", "C", 46.8, 1.8, 2.4, "Marksman", ht["harus_dihindari"]),
-        ("Pergerakan Win Rate", "S", 52.4, 8.2, 6.0, "Assassin", mm["win_rate"]),
-        ("Skor Tier 7 Hari", "A", 51.8, 6.4, 4.8, "Tank", mm["skor_tier_7_hari"]),
-        ("Skor Tier 1 Hari", "B", 50.6, 5.1, 3.9, "Support", mm["skor_tier_1_hari"]),
-    ]
+    if kind == "cards":
+        h = 190 + len(cat["items"]) * 82 + 70
+    elif kind == "tiers":
+        h = 190 + len(cat["groups"]) * 112 + 70
+    else:
+        max_rows = max(len(cat["movement"]["up"]), len(cat["movement"]["down"]), 1)
+        h = 220 + max_rows * 48 + 70
 
-    rank = 1
-    for label, tier, win, ban, pick, role, items in categories:
-        for item in items[:3]:
-            clean_hero = item[:22]
-            rows.append(
-                {
-                    "rank": rank,
-                    "hero": f"{clean_hero} ({label[:10]})",
-                    "tier": tier,
-                    "win": win,
-                    "ban": ban,
-                    "pick": pick,
-                    "role": role,
-                }
-            )
-            rank += 1
-            if len(rows) >= 13:
-                return rows
-
-    return rows or [
-        {"rank": 1, "hero": "Belum ada item terbaca", "tier": "B", "win": 50.0, "ban": 0.0, "pick": 0.0, "role": "Fighter"}
-    ]
-
-
-def render_card_png(rows: list[dict], badge_text: str = "META & TIER") -> bytes:
-    w, h = 1040, 920
     img = Image.new("RGB", (w, h), (18, 22, 33))
     draw = ImageDraw.Draw(img)
 
-    for y in range(h):
-        shade = int(18 + (y / h) * 10)
-        draw.line([(0, y), (w, y)], fill=(shade, shade + 4, shade + 14))
+    accent = cat["accent"]
+    draw.rectangle([0, 0, 8, h], fill=accent)
 
-    draw.rectangle([0, 0, 8, h], fill=(225, 29, 72))
-
-    f_kicker = load_font(15, bold=True)
-    f_title = load_font(42, bold=True)
-    f_meta = load_font(18, bold=False)
-    f_badge = load_font(20, bold=True)
-    f_th = load_font(15, bold=True)
-    f_cell = load_font(20, bold=True)
+    f_kicker = load_font(14, bold=True)
+    f_title = load_font(34, bold=True)
     f_sub = load_font(17, bold=False)
-    f_footer = load_font(14, bold=False)
+    f_h2 = load_font(20, bold=True)
+    f_body = load_font(17, bold=False)
+    f_bold = load_font(18, bold=True)
+    f_foot = load_font(14, bold=False)
 
-    draw.text((48, 34), "M E T A   T R A C K E R", fill=(248, 113, 113), font=f_kicker)
-    draw.text((48, 60), "MLBB HERO TIER & META", fill=(255, 255, 255), font=f_title)
-
-    draw.rounded_rectangle([750, 46, 992, 102], radius=8, fill=(220, 38, 38))
-    draw.text((772, 62), badge_text, fill=(255, 255, 255), font=f_badge)
-
+    draw.text((44, 28), "MLBB META & TIER • 1 KATEGORI", fill=accent, font=f_kicker)
+    draw.text((44, 52), cat["title"], fill=(255, 255, 255), font=f_title)
     wib_now = datetime.now(timezone(timedelta(hours=7))).strftime("%d %b %Y, %H:%M WIB")
+    draw.text((44, 98), f"{cat['subtitle']} • {wib_now}", fill=(168, 179, 199), font=f_sub)
+    draw.line([(44, 132), (w - 44, 132)], fill=(45, 55, 75), width=2)
+
+    y = 152
+
+    if kind == "cards":
+        for idx, item in enumerate(cat["items"], start=1):
+            draw.rounded_rectangle([44, y, w - 44, y + 68], radius=8, fill=(26, 32, 46))
+            draw.text((62, y + 10), f"{idx}. {item['name']}", fill=(248, 250, 252), font=f_bold)
+            draw.text((420, y + 11), f"[{item['badge']}]", fill=accent, font=f_body)
+            note = item["note"] if item["note"] else "-"
+            draw.text((62, y + 38), note[:95], fill=(186, 196, 214), font=f_body)
+            y += 82
+
+    elif kind == "tiers":
+        for grp in cat["groups"]:
+            draw.rounded_rectangle([44, y, w - 44, y + 96], radius=8, fill=(26, 32, 46))
+            draw.rounded_rectangle([60, y + 14, 116, y + 50], radius=6, fill=accent)
+            draw.text((78, y + 20), grp["tier"], fill=(255, 255, 255), font=f_bold)
+            draw.text((132, y + 18), grp["desc"][:78], fill=(186, 196, 214), font=f_body)
+            heroes_str = ", ".join(grp["heroes"][:14])
+            draw.text((60, y + 60), heroes_str[:105], fill=(248, 250, 252), font=f_body)
+            y += 112
+
+    else:
+        col_mid = w // 2
+        draw.text((44, y), "NAIK", fill=(74, 222, 128), font=f_h2)
+        draw.text((col_mid + 20, y), "TURUN", fill=(248, 113, 113), font=f_h2)
+        y += 34
+
+        up_items = cat["movement"]["up"]
+        down_items = cat["movement"]["down"]
+        rows_count = max(len(up_items), len(down_items), 1)
+
+        for idx in range(rows_count):
+            row_bg = (26, 32, 46) if idx % 2 == 0 else (22, 27, 40)
+            draw.rounded_rectangle([44, y, col_mid - 14, y + 38], radius=6, fill=row_bg)
+            draw.rounded_rectangle([col_mid + 14, y, w - 44, y + 38], radius=6, fill=row_bg)
+
+            if idx < len(up_items):
+                u = up_items[idx]
+                draw.text((58, y + 9), f"{idx + 1}. {u['hero']}", fill=(248, 250, 252), font=f_body)
+                draw.text((col_mid - 115, y + 9), u["delta"], fill=(74, 222, 128), font=f_bold)
+
+            if idx < len(down_items):
+                d = down_items[idx]
+                draw.text((col_mid + 28, y + 9), f"{idx + 1}. {d['hero']}", fill=(248, 250, 252), font=f_body)
+                draw.text((w - 135, y + 9), d["delta"], fill=(248, 113, 113), font=f_bold)
+
+            y += 48
+
+    draw.line([(44, h - 42), (w - 44, h - 42)], fill=(45, 55, 75), width=1)
     draw.text(
-        (48, 124),
-        f"Diperbarui {wib_now} • {len(rows)} entri",
-        fill=(186, 196, 214),
-        font=f_meta,
-    )
-    draw.line([(48, 162), (992, 162)], fill=(185, 28, 28), width=2)
-
-    y_head = 186
-    draw.rectangle([48, y_head - 8, 992, y_head + 28], fill=(30, 36, 52))
-    for label, x in [
-        ("#", 66),
-        ("HERO / UPDATE", 120),
-        ("TIER", 525),
-        ("WIN %", 605),
-        ("BAN %", 705),
-        ("PICK %", 795),
-        ("ROLE", 880),
-    ]:
-        draw.text((x, y_head), label, fill=(156, 168, 190), font=f_th)
-
-    row_h = 50
-    start_y = 224
-    for idx, r in enumerate(rows[:13]):
-        y = start_y + idx * row_h
-        if idx % 2 == 1:
-            draw.rectangle([48, y - 4, 992, y + row_h - 8], fill=(26, 32, 46))
-
-        draw.text((66, y + 9), str(r["rank"]), fill=(148, 163, 184), font=f_sub)
-        draw.text((120, y + 7), str(r["hero"]), fill=(248, 250, 252), font=f_cell)
-
-        tier = str(r["tier"]).upper()
-        bg_c, fg_c = TIER_COLORS.get(tier, ((51, 65, 85), (255, 255, 255)))
-        draw.rounded_rectangle([525, y + 6, 575, y + 36], radius=6, fill=bg_c)
-        draw.text((538, y + 11), tier, fill=fg_c, font=f_sub)
-
-        win_val = float(r["win"])
-        win_color = (74, 222, 128) if win_val >= 50.0 else (248, 113, 113)
-        draw.text((605, y + 8), f"{win_val:.2f}%", fill=win_color, font=f_cell)
-        draw.rectangle([605, y + 36, 672, y + 39], fill=win_color)
-
-        ban_val = float(r["ban"])
-        ban_color = (250, 204, 21) if ban_val >= 20.0 else (226, 232, 240)
-        draw.text((705, y + 9), f"{ban_val:.2f}%", fill=ban_color, font=f_sub)
-
-        pick_val = float(r["pick"])
-        draw.text((795, y + 9), f"{pick_val:.2f}%", fill=(226, 232, 240), font=f_sub)
-
-        role = str(r["role"])
-        dot_c = ROLE_DOTS.get(role.split("/")[0], (148, 163, 184))
-        draw.ellipse([880, y + 15, 891, y + 26], fill=dot_c)
-        draw.text((898, y + 9), role, fill=(203, 213, 225), font=f_sub)
-
-    draw.line([(48, 882), (992, 882)], fill=(51, 65, 85), width=1)
-    draw.text(
-        (48, 892),
-        "Sumber: mlbb.io/id/hero-tier & mlbb.io/id/meta • Interval 9 jam 45 menit",
+        (44, h - 30),
+        "1 pesan = 1 kategori • Interval pembaruan 9 jam 45 menit",
         fill=(148, 163, 184),
-        font=f_footer,
+        font=f_foot,
     )
 
     buf = io.BytesIO()
@@ -273,14 +452,14 @@ def render_card_png(rows: list[dict], badge_text: str = "META & TIER") -> bytes:
     return buf.getvalue()
 
 
-def send_discord_png(png_bytes: bytes, content: str):
+def send_single_category_message(cat: dict, png_bytes: bytes):
     if not WEBHOOK_URL:
         raise RuntimeError("DISCORD_WEBHOOK_URL belum diatur di GitHub Secrets.")
-    payload = {"content": content}
+    payload = {"content": cat["caption"]}
     resp = requests.post(
         WEBHOOK_URL,
         data={"payload_json": json.dumps(payload)},
-        files={"file": ("mlbb-tier-meta.png", png_bytes, "image/png")},
+        files={"file": (f"{cat['id']}.png", png_bytes, "image/png")},
         timeout=30,
     )
     resp.raise_for_status()
@@ -310,22 +489,23 @@ def main():
         print(f"Belum genap 9 jam 45 menit. Sisa sekitar {sisa_menit} menit.")
         return
 
-    data = scrape_mlbb_data()
-    digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    categories = scrape_all_categories()
+    digest = hashlib.sha256(
+        json.dumps(categories, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
     if not FORCE_SEND and digest == prev_digest:
-        print("Tidak ada pembaruan konten pada mlbb.io/id/hero-tier & mlbb.io/id/meta.")
+        print("Tidak ada pembaruan kategori pada mlbb.io.")
         write_state(now_epoch, prev_digest)
         return
 
-    rows = build_table_rows(data)
-    png_bytes = render_card_png(rows, badge_text="META & TIER")
-    send_discord_png(
-        png_bytes,
-        "🛡️ **Update Tier Hero & Pergerakan Meta Mobile Legends** (`mlbb.io`)",
-    )
+    for cat in categories:
+        png_bytes = render_category_png(cat)
+        send_single_category_message(cat, png_bytes)
+        time.sleep(1.2)
+
     write_state(now_epoch, digest)
-    print("Gambar tabel berhasil dikirim ke Discord Webhook.")
+    print(f"Berhasil mengirim {len(categories)} pesan (1 kategori per pesan).")
 
 
 if __name__ == "__main__":
