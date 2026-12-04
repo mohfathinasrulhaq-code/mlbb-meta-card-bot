@@ -29,35 +29,18 @@ HTTP_HEADERS = {
     "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8",
 }
 
-ROLE_OR_LANE_EXACT = {
-    "tank",
-    "fighter",
-    "assassin",
-    "mage",
-    "marksman",
-    "support",
-    "exp lane",
-    "exp",
-    "jungle",
-    "jungler",
-    "gold lane",
-    "gold",
-    "mid lane",
-    "mid",
-    "roam",
-    "roamer",
-    "roles:",
-    "lanes:",
-    "role:",
-    "lane:",
-    "roles",
-    "lanes",
-    "tier",
-    "semua",
-    "filter",
-    "mlbb.io",
-    "mlbb",
-    ".io",
+ROLE_WORDS = {
+    "tank", "fighter", "assassin", "mage", "marksman", "support",
+    "roles", "role", "roles:", "role:",
+}
+
+LANE_WORDS = {
+    "exp", "exp lane", "jungle", "jungler", "gold", "gold lane",
+    "mid", "mid lane", "roam", "roamer", "lanes", "lane", "lanes:", "lane:",
+}
+
+ALL_ROLE_LANE_TOKENS = ROLE_WORDS | LANE_WORDS | {
+    "tier", "semua", "filter", "mlbb.io", "mlbb", ".io", "lane",
 }
 
 TIER_STYLES = {
@@ -107,20 +90,22 @@ def is_role_or_lane_text(text: str) -> bool:
     low = re.sub(r"\s+", " ", text or "").strip().lower()
     if not low:
         return True
-    if low in ROLE_OR_LANE_EXACT:
+    if low in ALL_ROLE_LANE_TOKENS or low.endswith(":"):
         return True
-    if low.endswith(":"):
-        return True
-    if re.fullmatch(
-        r"(tank|fighter|assassin|mage|marksman|support)(\s*/\s*(tank|fighter|assassin|mage|marksman|support))+",
-        low,
+
+    parts = [p.strip(" ,./-") for p in re.split(r"[,/]+", low) if p.strip(" ,./-")]
+    if parts and all(
+        p in ALL_ROLE_LANE_TOKENS
+        or re.fullmatch(r"(exp|jungle|gold|mid|roam)\s+lane", p)
+        or re.fullmatch(r"(tank|fighter|assassin|mage|marksman|support)", p)
+        for p in parts
     ):
         return True
-    if re.fullmatch(
-        r"(exp|jungle|gold|mid|roam)(\s+lane)?(\s*/\s*(exp|jungle|gold|mid|roam)(\s+lane)?)*",
-        low,
-    ):
+
+    words = [w.strip(" ,./-") for w in low.split() if w.strip(" ,./-")]
+    if words and all(w in ALL_ROLE_LANE_TOKENS for w in words):
         return True
+
     return False
 
 
@@ -167,7 +152,6 @@ def build_hero_image_lookup(soup: BeautifulSoup, base_url: str) -> dict[str, str
             if is_valid_hero_name(cleaned):
                 lookup[cleaned.lower()] = full_src
 
-        # Cek juga teks dekat <img> bila alt kosong
         parent = img.find_parent(["a", "div", "li", "button"])
         if parent:
             p_txt = re.sub(r"\s+", " ", parent.get_text(" ", strip=True)).strip()
@@ -178,7 +162,7 @@ def build_hero_image_lookup(soup: BeautifulSoup, base_url: str) -> dict[str, str
 
 
 def extract_tier_groups_with_images(
-    soup: BeautifulSoup, base_url: str, img_lookup: dict[str, str]
+    soup: BeautifulSoup, img_lookup: dict[str, str]
 ) -> list[dict]:
     groups_map = {}
     for code, (color, default_desc) in TIER_STYLES.items():
@@ -213,6 +197,9 @@ def extract_tier_groups_with_images(
             re.I,
         ):
             groups_map[current_tier]["desc"] = line
+            continue
+
+        if is_role_or_lane_text(line):
             continue
 
         if is_valid_hero_name(line):
@@ -441,7 +428,7 @@ def scrape_all_categories() -> list[dict]:
             "caption": "💎 **Permata Tersembunyi** (`mlbb.io/id/hero-tier`)",
         })
 
-    tier_groups = extract_tier_groups_with_images(tier_soup, TIER_URL, combined_imgs)
+    tier_groups = extract_tier_groups_with_images(tier_soup, combined_imgs)
     if tier_groups:
         categories.append({
             "id": "tier-list",
@@ -557,7 +544,6 @@ def render_category_png(cat: dict) -> bytes:
     wib_now = datetime.now(timezone(timedelta(hours=7))).strftime("%d %b %Y, %H:%M WIB")
 
     if kind == "tiers":
-        # Baris tier persis seperti website: kotak warna di kiri, deskripsi di atas, deretan foto hero di bawah
         cols_count = 12
         tile_sz = 64
         gap_x = 8
@@ -570,7 +556,10 @@ def render_category_png(cat: dict) -> bytes:
         tier_layout = []
         total_h = 156
         for grp in cat["groups"]:
-            heroes = grp["heroes"][:36]
+            # Prioritaskan foto hero saja; jika tidak ada foto, pakai nama hero saja tanpa role/lane
+            heroes = [h for h in grp["heroes"] if not is_role_or_lane_text(h["name"])][:36]
+            if not heroes:
+                continue
             rows_needed = max(1, (len(heroes) + cols_count - 1) // cols_count)
             box_h = max(104, 42 + rows_needed * (tile_sz + gap_y) + 12)
             tier_layout.append((grp, heroes, box_h))
@@ -589,7 +578,6 @@ def render_category_png(cat: dict) -> bytes:
             t_color = grp.get("color", accent)
             draw.rounded_rectangle([44, y, w - 44, y + box_h], radius=8, fill=(24, 29, 42, 255))
 
-            # Kotak tier di kiri (SS, S, A, B, C, D)
             draw.rounded_rectangle(
                 [44, y, 44 + left_badge_w, y + box_h], radius=8, fill=(*t_color, 255)
             )
@@ -600,10 +588,8 @@ def render_category_png(cat: dict) -> bytes:
             draw.text((cx_badge - 14, cy_badge - 20), t_code, fill=(255, 255, 255, 255), font=t_font)
             draw.text((cx_badge - 16, cy_badge + 16), "TIER", fill=(241, 245, 249, 255), font=f_kicker)
 
-            # Deskripsi tier di atas grid hero
             draw.text((grid_left, y + 10), grp["desc"], fill=(186, 196, 214, 255), font=f_body)
 
-            # Grid foto hero (jika ada foto -> tampilkan foto saja; jika tidak ada foto -> nama hero jelas)
             gy = y + 36
             for idx, h_obj in enumerate(heroes):
                 r_idx = idx // cols_count
@@ -637,7 +623,6 @@ def render_category_png(cat: dict) -> bytes:
         return buf.getvalue()
 
     elif kind == "cards":
-        # Grid 4 kolom per baris mirip tampilan kartu rekomendasi di website sumber
         card_cols = 4
         margin_x = 44
         gap = 14
@@ -703,7 +688,6 @@ def render_category_png(cat: dict) -> bytes:
         return buf.getvalue()
 
     else:
-        # 2 kolom NAIK (kiri) & TURUN (kanan) seperti website sumber
         margin_x = 44
         col_gap = 24
         col_w = (w - margin_x * 2 - col_gap) // 2
